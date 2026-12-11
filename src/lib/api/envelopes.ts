@@ -18,7 +18,9 @@ import {
   deadlineDaysSchema,
   reminderIntervalDaysSchema,
 } from "../schemas/envelope.ts";
+import { selectionRuleNeedsAnswer, selectionRules } from "../field-choices.ts";
 import { fieldTypeSchema } from "../schemas/field.ts";
+import { dateFormats } from "../signing-date.ts";
 import {
   MAX_COPY_RECIPIENTS_PER_ENVELOPE,
   MAX_SIGNERS_CEILING,
@@ -92,12 +94,15 @@ const apiSignerSchema = z.object({
 });
 
 const apiFieldSchema = z.object({
+  dateFormat: z.enum(dateFormats).optional(),
   groupId: z.string().trim().min(1).max(64).optional(),
   height: z.number().finite().gt(0).max(1),
   label: z.string().trim().max(120).optional(),
   options: z.array(z.string()).optional(),
   page: z.number().int().positive(),
   required: z.boolean().optional(),
+  selectionCount: z.number().int().optional(),
+  selectionRule: z.enum(selectionRules).optional(),
   signer: refSchema,
   type: fieldTypeSchema,
   width: z.number().finite().gt(0).max(1),
@@ -291,13 +296,15 @@ export async function createEnvelopeForApi(
       },
       database,
     );
-    const idByEmail = new Map(
-      signers.signers.map((signer) => [signer.email.toLowerCase(), signer.id]),
+    // Matched by place in the list, which the save keeps as the signing
+    // order: two signers may share an email address.
+    const idBySignOrder = new Map(
+      signers.signers.map((signer) => [signer.signOrder, signer.id]),
     );
     const idByRef = new Map<string, string>();
 
-    for (const signer of input.signers) {
-      const id = idByEmail.get(signer.email.toLowerCase());
+    for (const [index, signer] of input.signers.entries()) {
+      const id = idBySignOrder.get(index + 1);
 
       if (!id) {
         throw new Error("A signer that was just saved could not be found.");
@@ -315,12 +322,18 @@ export async function createEnvelopeForApi(
       envelopeId,
       {
         fields: input.fields.map((field) => ({
+          dateFormat: field.dateFormat,
           groupId: field.groupId,
           height: field.height,
           label: field.label,
           options: field.options,
           page: field.page,
-          required: field.required ?? true,
+          // A checkbox group's rule says whether its boxes need an answer.
+          required: field.selectionRule
+            ? selectionRuleNeedsAnswer(field.selectionRule)
+            : (field.required ?? true),
+          selectionCount: field.selectionCount,
+          selectionRule: field.selectionRule,
           signerId: idByRef.get(field.signer),
           type: field.type,
           width: field.width,

@@ -4,6 +4,11 @@ import { randomUUID } from "node:crypto";
 import { type Branding } from "./branding.ts";
 import { removeUnclaimedEnvelopeCertificates } from "./certificate-cleanup.ts";
 import {
+  type SignedInAccount,
+  saveSignature,
+  savedSignatureAccountForSigner,
+} from "./saved-signature.ts";
+import {
   type DbExecutor,
   type DbPool,
   getDb,
@@ -79,7 +84,11 @@ import {
   storeEnvelopeCertificatePdf,
   storeRecipientEnvelopeCertificatePdf,
 } from "./services/pdf-finalize.ts";
-import { buildSigningInvitationEmail } from "./services/signing-invitation-email.ts";
+import {
+  buildSigningInvitationEmail,
+  subjectForSigner,
+} from "./services/signing-invitation-email.ts";
+import { findSignersSharingEmailOrNone } from "./signers-sharing-email.ts";
 import { readEmbedEvidence } from "./embedding.ts";
 import { issueSigningLink } from "./services/signing-links.ts";
 import { signingProviderById } from "./services/signing-providers.ts";
@@ -103,7 +112,13 @@ import {
   isEnvelopeExpired,
   nextSignerLinkExpiresAt,
 } from "./envelope-deadline.ts";
-import { describeEntryProblem, judgeRadioGroups } from "./field-choices.ts";
+import {
+  describeCheckboxGroupProblem,
+  describeEntryProblem,
+  judgeCheckboxGroups,
+  judgeRadioGroups,
+  type SelectionRule,
+} from "./field-choices.ts";
 import { consumeRateLimit, refundRateLimit } from "./security/rate-limit.ts";
 import {
   buildDisclosureSections,
@@ -130,6 +145,7 @@ import {
   routeAfterSignatures,
   signingStepOf,
 } from "./signing-steps.ts";
+import { type DateFormat, formatSigningDate } from "./signing-date.ts";
 
 export type SigningRequestMeta = {
   ipAddress?: string | null;
@@ -198,8 +214,11 @@ type SigningSignerRow = {
 type SigningFieldRow = {
   checked: boolean | null;
   createdAt: number;
+  dateFormat: DateFormat | null;
   envelopeId: string;
   groupId: string | null;
+  selectionCount: number | null;
+  selectionRule: SelectionRule | null;
   height: number;
   id: string;
   imageKey: string | null;
@@ -276,6 +295,8 @@ type SubmitSigningOptions = {
   /** Set when a signing provider signed: see provider-signing.ts. */
   providerSignature?: ProviderSignatureCompletion;
   requestMeta?: SigningRequestMeta;
+  /** The account this browser is signed in to, if any: see saved-signature.ts. */
+  signedInAccount?: SignedInAccount | null;
   storageService?: StorageService;
   /** The extra checks this browser has passed for the link (from its cookie). */
   verifiedMethods?: readonly SignerCheckMethod[];
@@ -549,7 +570,10 @@ function mapFieldRow(row: SigningFieldRow) {
     checked: row.checked,
     createdAt: row.createdAt,
     envelopeId: row.envelopeId,
+    dateFormat: row.dateFormat ?? undefined,
     groupId: row.groupId ?? undefined,
+    selectionCount: row.selectionCount ?? undefined,
+    selectionRule: row.selectionRule ?? undefined,
     height: row.height,
     id: row.id,
     imageKey: row.imageKey,
@@ -728,6 +752,9 @@ async function listFieldRows(
         checked,
         options,
         group_id AS "groupId",
+        selection_rule AS "selectionRule",
+        selection_count AS "selectionCount",
+        date_format AS "dateFormat",
         submitted_at AS "submittedAt",
         created_at AS "createdAt",
         updated_at AS "updatedAt"
@@ -926,22 +953,6 @@ async function buildImageDataUrl(
   return `data:${imageObject.contentType ?? "image/png"};base64,${Buffer.from(imageObject.body).toString("base64")}`;
 }
 
-function formatLocalSigningDate(
-  submittedAt: number,
-  timezoneOffsetMinutes: number,
-): string {
-  const localDateTime = new Date(
-    submittedAt * 1000 - timezoneOffsetMinutes * 60 * 1000,
-  );
-
-  return new Intl.DateTimeFormat("en-US", {
-    day: "numeric",
-    month: "long",
-    timeZone: "UTC",
-    year: "numeric",
-  }).format(localDateTime);
-}
-
 export function parsePngDataUrl(dataUrl: string): Uint8Array {
   const match = dataUrl
     .trim()
@@ -1044,7 +1055,8 @@ function isFieldSubmissionComplete(
     case "dropdown":
       return typeof update.value === "string" && update.value.trim().length > 0;
     case "checkbox":
-      return update.checked === true;
+      // A box of a group is judged with the rest of its group.
+      return Boolean(field.groupId) || update.checked === true;
     case "radio":
       // One button is never the whole answer: the group is judged together,
       // once every button's value is known.
@@ -1080,6 +1092,25 @@ function assertRadioGroupsAnswered(
       "Complete all required fields before finishing.",
       400,
     );
+  }
+}
+
+/**
+ * Checks the checkbox groups against their rules: at least, at most or
+ * exactly so many boxes ticked, or all of them.
+ */
+function assertCheckboxGroupsAnswered(
+  fields: ReadonlyArray<ReturnType<typeof fieldRecordSchema.parse>>,
+  updates: ReadonlyMap<string, FieldPersistenceUpdate>,
+) {
+  const problem = judgeCheckboxGroups(
+    fields,
+    (field) =>
+      field.id !== undefined && updates.get(field.id)?.checked === true,
+  );
+
+  if (problem) {
+    throw new SigningMutationError(describeCheckboxGroupProblem(problem), 400);
   }
 }
 
@@ -1270,7 +1301,10 @@ async function sendCompletionEmails(input: {
       filename: `${fileNameStem} - certificate.pdf`,
     },
   ];
-  const attach = fitsAsAttachments(attachments);
+  const attach = fitsAsAttachments(
+    attachments,
+    input.emailService.maxAttachmentBytes,
+  );
   const senderName = normalizeSenderName(input.sender);
   const issuedAt = Math.floor(Date.now() / 1000);
   const branding = await getBranding();
@@ -1567,6 +1601,11 @@ export async function sendSignerEmailCode(
   }
 
   const minutes = Math.round(EMAIL_CODE_TTL_SECONDS / 60);
+  // Two signers who share an address both get codes there: the subject says
+  // whose code it is.
+  const sharedAddress = (
+    await findSignersSharingEmailOrNone(context.envelope.id, database)
+  ).has(context.signer.id!);
   const textBody = [
     `Hi ${context.signer.name},`,
     "",
@@ -1588,7 +1627,11 @@ export async function sendSignerEmailCode(
   try {
     delivery = await emailService.send({
       htmlBody: body.htmlBody,
-      subject: `Your code for "${context.envelope.title}"`,
+      subject: subjectForSigner(
+        `Your code for "${context.envelope.title}"`,
+        context.signer.name,
+        sharedAddress,
+      ),
       template: "signing_code",
       textBody: body.textBody,
       to: context.signer.email,
@@ -1861,6 +1904,9 @@ async function readSignerDisclosure(
   );
 
   return {
+    // Where this install asks for the agreement: before the document opens,
+    // or in the Finish dialog. Read with the words, so both are current.
+    atFinish: settings.consentAtFinish,
     customDisclosure,
     sections,
     // A custom disclosure is named by the words as this signer reads them,
@@ -2136,6 +2182,7 @@ export async function getSigningPayloadForToken(
   const currentSignerFields = context.fields
     .filter((field) => field.signerId === context.signer.id)
     .map((field) => ({
+      dateFormat: field.dateFormat,
       groupId: field.groupId,
       height: field.height,
       id: field.id,
@@ -2143,6 +2190,8 @@ export async function getSigningPayloadForToken(
       options: field.options,
       page: field.page,
       required: field.required,
+      selectionCount: field.selectionCount,
+      selectionRule: field.selectionRule,
       signerId: field.signerId,
       signerName: context.signer.name,
       type: field.type,
@@ -2193,6 +2242,7 @@ export async function getSigningPayloadForToken(
     consentedAt: checkState.consentedAt,
     currentSignerFields,
     disclosure: {
+      atFinish: disclosure.atFinish,
       sections: disclosure.sections,
       statement: CONSENT_STATEMENT,
       version: disclosure.version,
@@ -2534,10 +2584,6 @@ function buildSignerSubmission(
 
   // Names this submission's drawn signatures apart from any other's.
   const submissionId = randomUUID();
-  const localDateValue = formatLocalSigningDate(
-    submittedAt,
-    parsedInput.clientTimezoneOffsetMinutes,
-  );
   const drawnSignatureUploads: Array<{
     body: Uint8Array;
     imageKey: string;
@@ -2605,7 +2651,11 @@ function buildSignerSubmission(
         imageKey: null,
         inputMethod: "auto",
         submittedAt,
-        value: localDateValue,
+        value: formatSigningDate(
+          submittedAt * 1000,
+          parsedInput.clientTimezoneOffsetMinutes,
+          field.dateFormat,
+        ),
       });
       continue;
     }
@@ -2681,6 +2731,7 @@ function buildSignerSubmission(
   }
 
   assertRadioGroupsAnswered(currentSignerFields, fieldUpdates);
+  assertCheckboxGroupsAnswered(currentSignerFields, fieldUpdates);
 
   return {
     currentSignerFields,
@@ -2758,6 +2809,42 @@ export async function approveSigningForToken(
   );
 }
 
+/**
+ * Kept only for a browser signed in to the account that confirmed the
+ * signer's address, never from the link alone, and never when embedded: the
+ * framing site holds the link. Never fails the signing.
+ */
+async function rememberSignedSignature(
+  email: string,
+  account: SignedInAccount | null | undefined,
+  input: SigningSubmission,
+  embedded: boolean,
+  database: DbExecutor,
+): Promise<void> {
+  const userId = savedSignatureAccountForSigner(account, email);
+
+  const field = input.fields.find(
+    (entry) => entry.fieldId === input.rememberSignatureFieldId,
+  );
+
+  if (
+    embedded ||
+    !userId ||
+    !field ||
+    field.type !== "signature" ||
+    !("inputMethod" in field) ||
+    field.inputMethod !== "drawn"
+  ) {
+    return;
+  }
+
+  await saveSignature(userId, field.imageDataUrl, database).catch(
+    (error: unknown) => {
+      console.error("Failed to keep the signer's signature:", error);
+    },
+  );
+}
+
 async function submitSigningOnce(
   token: string,
   input: unknown,
@@ -2766,6 +2853,7 @@ async function submitSigningOnce(
     emailService: givenEmailService,
     providerSignature,
     requestMeta = {},
+    signedInAccount,
     storageService: givenStorageService,
     verifiedMethods = [],
     verifyPassword,
@@ -3133,6 +3221,12 @@ async function submitSigningOnce(
       // an embedded envelope nobody is emailed: the app starts the next
       // step's turns, and the signer.signed webhook shows who is next.
       const invitations = embedded ? [] : nextSignerDeliveries;
+      // The signature is saved by now, so a failed lookup only leaves the
+      // invitations without the name of who each is for.
+      const sharingEmail =
+        invitations.length > 0
+          ? await findSignersSharingEmailOrNone(context.envelope.id, database)
+          : new Set<string>();
 
       for (const nextSignerDelivery of invitations) {
         try {
@@ -3144,6 +3238,7 @@ async function submitSigningOnce(
               role: nextSignerDelivery.role,
               part11: Boolean(context.envelope.part11),
               senderName: normalizeSenderName(context.sender),
+              sharedAddress: sharingEmail.has(nextSignerDelivery.id),
               signerEmail: nextSignerDelivery.email,
               signerName: nextSignerDelivery.name,
               signingUrl: nextSignerDelivery.url,
@@ -3167,6 +3262,14 @@ async function submitSigningOnce(
           );
         }
       }
+
+      await rememberSignedSignature(
+        context.signer.email,
+        signedInAccount,
+        parsedInput,
+        Boolean(embedded),
+        database,
+      );
 
       return signingSubmitResponseSchema.parse({
         envelopeId: context.envelope.id,
@@ -3462,6 +3565,14 @@ async function submitSigningOnce(
         error,
       );
     }
+
+    await rememberSignedSignature(
+      context.signer.email,
+      signedInAccount,
+      parsedInput,
+      Boolean(embedded),
+      database,
+    );
 
     return signingSubmitResponseSchema.parse({
       envelopeId: context.envelope.id,
